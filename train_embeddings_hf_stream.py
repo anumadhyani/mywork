@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import random
 import tempfile
 from dataclasses import dataclass
 
@@ -136,16 +137,51 @@ def _load_image_pil(img_obj):
     return None
 
 
-def _make_embedder(device: str):
+def _augment_pil(pil, rng):
+    """Balanced degradation augmentation — applied to both classes so the model
+    can't learn 'compressed = real' or 'pristine = fake' shortcuts."""
+    import io
+    import random
+
+    from PIL import Image, ImageFilter
+
+    im = pil
+    if rng.random() < 0.5:
+        quality = rng.randint(55, 98)
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=quality)
+        buf.seek(0)
+        im = Image.open(buf).convert("RGB")
+    if rng.random() < 0.4:
+        w, h = im.size
+        scale = rng.uniform(0.4, 0.95)
+        small = im.resize((max(8, int(w * scale)), max(8, int(h * scale))))
+        im = small.resize((w, h))
+    if rng.random() < 0.25:
+        im = im.filter(ImageFilter.GaussianBlur(radius=rng.uniform(0.1, 1.4)))
+    return im
+
+
+def _make_embedder(device: str, backbone: str = "mobilenet"):
     import torch
+
+    if device == "mps" and not torch.backends.mps.is_available():
+        device = "cpu"
+
+    if backbone == "clip_vit_b32":
+        import open_clip
+
+        model, _, preprocess = open_clip.create_model_and_transforms(
+            "ViT-B-32", pretrained="laion2b_s34b_b79k"
+        )
+        model.eval().to(device)
+        return model, preprocess, device
+
     from torchvision import models
 
     weights = models.MobileNet_V3_Large_Weights.DEFAULT
     model = models.mobilenet_v3_large(weights=weights)
     model.classifier = torch.nn.Identity()
-
-    if device == "mps" and not torch.backends.mps.is_available():
-        device = "cpu"
 
     model.eval().to(device)
     preprocess = weights.transforms()
@@ -158,7 +194,7 @@ def _embed_batch(model, preprocess, device: str, pil_images: list):
 
     tensor = torch.stack([preprocess(im) for im in pil_images]).to(device)
     with torch.no_grad():
-        out = model(tensor)
+        out = model.encode_image(tensor) if hasattr(model, "encode_image") else model(tensor)
     return out.detach().cpu().numpy()
 
 
@@ -206,13 +242,29 @@ def _iter_batches(dataset: str, split: str, seed: int, limit: int, batch_size: i
 class _ExtraSpec:
     name: str
     split: str
-    label: int
+    label: object  # int (forced) or str (label column name)
     limit: int
 
 
+_LABEL_STR_MAP = {
+    "fake": 1, "ai": 1, "synthetic": 1, "generated": 1, "1": 1, "true": 1,
+    "real": 0, "human": 0, "authentic": 0, "0": 0, "false": 0,
+}
+
+
+def _extra_example_label(spec: "_ExtraSpec", ex: dict):
+    if isinstance(spec.label, int):
+        return spec.label
+    raw = ex.get(str(spec.label))
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return int(raw)
+    return _LABEL_STR_MAP.get(str(raw).strip().lower())
+
+
 def _parse_extra_datasets(raw: str) -> list[_ExtraSpec]:
-    # Format: hf_dataset:split:label[:limit][,hf_dataset:split:label[:limit]...]
-    # label: 0=Real, 1=AI (forced for every example in that dataset)
+    # Format: hf_dataset[/config]:split:label[:limit][,...]
+    # label: 0/1 forced for every example, or a column name read per example
+    # (string values real/fake/ai/synthetic/human are mapped to 0/1).
     specs: list[_ExtraSpec] = []
     for part in (raw or "").split(","):
         part = part.strip()
@@ -226,19 +278,25 @@ def _parse_extra_datasets(raw: str) -> list[_ExtraSpec]:
             name, split, label, limit = bits[0], bits[1], bits[2], int(bits[3])
         else:
             raise ValueError(
-                f"Invalid --extra-datasets entry '{part}'. Expected name:split:label[:limit]"
+                f"Invalid --extra-datasets entry '{part}'. Expected name[/config]:split:label[:limit]"
             )
         specs.append(
-            _ExtraSpec(name=name.strip(), split=split.strip(), label=int(label), limit=int(limit))
+            _ExtraSpec(
+                name=name.strip(),
+                split=split.strip(),
+                label=int(label) if str(label).isdigit() else str(label).strip(),
+                limit=int(limit),
+            )
         )
     return specs
 
 
 def _iter_extra_examples(spec: _ExtraSpec, seed: int, shuffle: bool, shuffle_buffer: int):
-    # Yields decoded (pil, label) pairs for an extra dataset with a forced label.
+    # Yields decoded (pil, label) pairs for an extra dataset.
     from datasets import load_dataset  # type: ignore
 
-    ds = load_dataset(spec.name, split=spec.split, streaming=True)
+    ds_name, _, config = spec.name.rpartition("/") if spec.name.count("/") >= 2 else (spec.name, "", "")
+    ds = load_dataset(ds_name, config or None, split=spec.split, streaming=True)
     if shuffle and shuffle_buffer and shuffle_buffer > 0:
         try:
             ds = ds.shuffle(seed=seed, buffer_size=int(shuffle_buffer))
@@ -253,8 +311,11 @@ def _iter_extra_examples(spec: _ExtraSpec, seed: int, shuffle: bool, shuffle_buf
         pil = _load_image_pil(img) if img is not None else None
         if pil is None:
             continue
+        lab = _extra_example_label(spec, ex)
+        if lab is None:
+            continue
         seen += 1
-        yield pil, int(spec.label)
+        yield pil, lab
 
 
 def _iter_mixed_train_examples(
@@ -307,6 +368,7 @@ def _export_onnx(model, out_path: str):
         input_names=["input"],
         output_names=["embedding"],
         opset_version=17,
+        dynamo=False,
         dynamic_axes={"input": {0: "batch"}, "embedding": {0: "batch"}},
     )
 
@@ -400,6 +462,24 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--device", default="cpu", choices=["cpu", "mps"])
+    parser.add_argument(
+        "--backbone",
+        choices=["mobilenet", "clip_vit_b32"],
+        default="mobilenet",
+        help="Embedding backbone: MobileNetV3-Large or CLIP ViT-B/32 (UnivFD-style, better cross-generator generalization).",
+    )
+    parser.add_argument(
+        "--augment",
+        choices=["on", "off"],
+        default="off",
+        help="Apply balanced JPEG/resize/blur degradation to both classes during training.",
+    )
+    parser.add_argument(
+        "--knn-bank",
+        type=int,
+        default=0,
+        help="If >0, reservoir-sample N training embeddings and also evaluate a nearest-neighbor head (UnivFD kNN variant).",
+    )
     parser.add_argument(
         "--shuffle",
         choices=["on", "off"],
@@ -520,7 +600,8 @@ def main() -> None:
     classes = np.asarray([0, 1], dtype=np.int64)
 
     # --- Shared embedder (reuse one MobileNet instance for train + test) ---
-    model, preprocess, device = _make_embedder(device=args.device)
+    model, preprocess, device = _make_embedder(device=args.device, backbone=args.backbone)
+    rng_aug = random.Random(args.seed)
 
     def embed_batch(pil_images: list):
         return _embed_batch(model, preprocess, device=device, pil_images=pil_images)
@@ -538,6 +619,20 @@ def main() -> None:
     # --- Real embedding pool for oversampling ---
     # Stores embeddings only (not images) to allow 1:1 balancing against AI during streaming.
     real_pool: list[np.ndarray] = []
+
+    # --- kNN experiment: keep a bounded bank of training embeddings ---
+    knn_X: list[np.ndarray] = []
+    knn_y: list[np.ndarray] = []
+    knn_seen = 0
+
+    def knn_add(X: np.ndarray, y: np.ndarray) -> None:
+        nonlocal knn_seen
+        if int(args.knn_bank) <= 0 or knn_seen >= int(args.knn_bank):
+            return
+        take = min(int(args.knn_bank) - knn_seen, int(X.shape[0]))
+        knn_X.append(X[:take].astype(np.float32, copy=True))
+        knn_y.append(y[:take].astype(np.int64, copy=True))
+        knn_seen += take
 
     def batch_sample_weight(y: np.ndarray) -> np.ndarray | None:
         if args.class_weight == "none":
@@ -588,6 +683,8 @@ def main() -> None:
             if pil is None:
                 skipped_train += 1
                 continue
+            if args.augment == "on":
+                pil = _augment_pil(pil, rng_aug)
 
             pil_batch.append(pil)
             y_batch.append(int(label_a))
@@ -602,6 +699,7 @@ def main() -> None:
             if len(pil_batch) >= args.batch_size:
                 X = embed_batch(pil_batch)
                 y = np.asarray(y_batch, dtype=np.int64)
+                knn_add(X, y)
 
                 # --- Update pool with any real embeddings in this batch ---
                 if args.oversample_real != "none":
@@ -727,6 +825,7 @@ def main() -> None:
     skipped_test = 0
     pil_batch = []
     y_batch = []
+    test_X: list[np.ndarray] = []
 
     for ex in _iter_stream(args.dataset, split=args.test_split, seed=args.seed):
         if args.limit_test and seen_test >= args.limit_test:
@@ -748,6 +847,8 @@ def main() -> None:
 
         if len(pil_batch) >= args.batch_size:
             X = embed_batch(pil_batch)
+            if int(args.knn_bank) > 0:
+                test_X.append(X.astype(np.float32, copy=False))
             yp = final_clf.predict(X)
             proba = final_clf.predict_proba(X)
             p_ai_list.extend([float(v) for v in proba[:, 1].tolist()])
@@ -758,6 +859,8 @@ def main() -> None:
 
     if pil_batch:
         X = embed_batch(pil_batch)
+        if int(args.knn_bank) > 0:
+            test_X.append(X.astype(np.float32, copy=False))
         yp = final_clf.predict(X)
         proba = final_clf.predict_proba(X)
         p_ai_list.extend([float(v) for v in proba[:, 1].tolist()])
@@ -783,6 +886,28 @@ def main() -> None:
     if p_ai.size == yt.size:
         _report_precision_coverage(yt, p_ai, target_precision=float(args.target_precision))
 
+    # --- kNN head experiment (UnivFD nearest-neighbor variant) ---
+    if int(args.knn_bank) > 0 and knn_X and test_X:
+        bank_X = np.vstack(knn_X)
+        bank_y = np.concatenate(knn_y)
+        Xt = np.vstack(test_X)
+        bank_Xn = bank_X / np.maximum(np.linalg.norm(bank_X, axis=1, keepdims=True), 1e-8)
+        Xtn = Xt / np.maximum(np.linalg.norm(Xt, axis=1, keepdims=True), 1e-8)
+        sims = Xtn @ bank_Xn.T
+        for k in (1, 5):
+            kk = min(k, bank_X.shape[0])
+            top = np.argpartition(-sims, kk - 1, axis=1)[:, :kk]
+            top_labels = bank_y[top]  # (n_test, kk)
+            top_sims = np.take_along_axis(sims, top, axis=1)
+            # Similarity-weighted vote mapped to p_ai.
+            w = np.maximum(top_sims, 1e-6)
+            p_ai_knn = (top_labels * w).sum(axis=1) / w.sum(axis=1)
+            pred_knn = (p_ai_knn >= 0.5).astype(np.int64)
+            acc = float((pred_knn == yt).mean()) * 100.0
+            print(f"kNN head (k={kk}, bank={bank_X.shape[0]}): acc={acc:.2f}%")
+            print(confusion_matrix(yt, pred_knn))
+            _report_precision_coverage(yt, p_ai_knn, target_precision=float(args.target_precision))
+
     # --- Save meta ---
     meta = {
         "dataset": args.dataset,
@@ -797,6 +922,8 @@ def main() -> None:
         "class_weight": args.class_weight,
         "batch_size": int(args.batch_size),
         "device": device,
+        "backbone": args.backbone,
+        "augment": args.augment,
         "extra_datasets": [f"{s.name}:{s.split}:{s.label}:{s.limit}" for s in extra_specs],
         "extra_mix": float(args.extra_mix),
         "extra_seen": int(extra_seen),
@@ -811,12 +938,24 @@ def main() -> None:
     if args.export_onnx and not os.path.exists(args.onnx_out):
         try:
             import torch
-            from torchvision import models as tv_models
 
-            weights = tv_models.MobileNet_V3_Large_Weights.DEFAULT
-            backbone = tv_models.mobilenet_v3_large(weights=weights)
-            backbone.classifier = torch.nn.Identity()
-            _export_onnx(backbone, args.onnx_out)
+            if args.backbone == "clip_vit_b32":
+                class _ClipEncode(torch.nn.Module):
+                    def __init__(self, m):
+                        super().__init__()
+                        self.m = m
+
+                    def forward(self, x):
+                        return self.m.encode_image(x)
+
+                _export_onnx(_ClipEncode(model).eval().to("cpu"), args.onnx_out)
+            else:
+                from torchvision import models as tv_models
+
+                weights = tv_models.MobileNet_V3_Large_Weights.DEFAULT
+                backbone = tv_models.mobilenet_v3_large(weights=weights)
+                backbone.classifier = torch.nn.Identity()
+                _export_onnx(backbone, args.onnx_out)
             print("Saved ONNX backbone to:", args.onnx_out)
         except Exception as e:
             print("ONNX export skipped:", str(e))

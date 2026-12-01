@@ -18,3 +18,7 @@ chrome_extension_latest/icons/*.jpg
 mobile_app/.expo/
 mobile_app/node_modules/
 .env
+
+# CLIP embedding backbone is 351MB — too large for git; downloaded at boot via EMBEDDING_ONNX_URL.
+models/clip_vit_b32_embedding.onnx
+models/clip_vit_b32_embedding.onnx.data

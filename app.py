@@ -41,10 +41,14 @@ import jwt
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2 import id_token as google_id_token
 
-from model import DEFAULT_MODEL_PATH, embedding_stack_status, predict_image
+from model import DEFAULT_MODEL_PATH, embedding_stack_status, predict_image, start_embedding_download
 
 
 app = Flask(__name__)
+
+# Kick off a background download of the embedding ONNX if it's too large to
+# ship in git (e.g. the 351MB CLIP backbone) and EMBEDDING_ONNX_URL is set.
+start_embedding_download()
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 CORS(app)
 

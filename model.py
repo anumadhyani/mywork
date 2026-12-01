@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import os
 import logging
+import shutil
+import threading
+import urllib.request
 from functools import lru_cache
 
 import joblib
@@ -30,7 +33,51 @@ _CLF_CANDIDATES = [
     )
 ]
 
+# CLIP-backbone classifiers (512-d embeddings) — selected automatically when the
+# embedding ONNX is a CLIP model (filename contains "clip").
+_CLIP_CLF_CANDIDATES = [
+    os.path.join(_MODELS_DIR, name)
+    for name in (
+        "embedding_head_clip_v4.joblib",
+    )
+]
+
 DEFAULT_EMBEDDING_CLF_PATH = os.getenv("EMBEDDING_CLF_PATH") or _CLF_CANDIDATES[0]
+
+# The production ONNX may be too large to commit to git (>100MB). If it is
+# missing at boot and a URL is configured, download it once in the background.
+_EMBEDDING_ONNX_URL = os.getenv("EMBEDDING_ONNX_URL", "")
+_EMB_ONNX_DOWNLOAD = {"running": False, "error": ""}
+
+
+def _download_embedding_onnx():
+    path = DEFAULT_EMBEDDING_ONNX_PATH
+    if not _EMBEDDING_ONNX_URL or os.path.exists(path):
+        return
+    tmp = f"{path}.dl-{os.getpid()}"
+    try:
+        _EMB_ONNX_DOWNLOAD["running"] = True
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        logging.warning("embedding_onnx_download_start %s", _EMBEDDING_ONNX_URL)
+        with urllib.request.urlopen(_EMBEDDING_ONNX_URL, timeout=120) as resp, open(tmp, "wb") as out:
+            shutil.copyfileobj(resp, out, length=4 * 1024 * 1024)
+        os.replace(tmp, path)
+        _load_embedding_stack.cache_clear()
+        logging.warning("embedding_onnx_download_done %s", path)
+    except Exception as e:
+        _EMB_ONNX_DOWNLOAD["error"] = f"{type(e).__name__}: {e}"
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        logging.warning("embedding_onnx_download_failed %s", e)
+    finally:
+        _EMB_ONNX_DOWNLOAD["running"] = False
+
+
+def start_embedding_download():
+    if _EMBEDDING_ONNX_URL and not os.path.exists(DEFAULT_EMBEDDING_ONNX_PATH):
+        threading.Thread(target=_download_embedding_onnx, daemon=True).start()
 
 class LinearBinaryHead:
     """Pure-numpy linear binary head (replaces pickled SGDClassifier internals)."""
@@ -136,14 +183,21 @@ def _load_embedding_stack():
     global _EMBEDDING_STACK_ERROR
     if os.getenv("EMBEDDING_CLF_PATH"):
         candidates = [DEFAULT_EMBEDDING_CLF_PATH]
+    elif _CLIP_NORM:
+        candidates = [p for p in _CLIP_CLF_CANDIDATES if os.path.exists(p)]
     else:
         candidates = [p for p in _CLF_CANDIDATES if os.path.exists(p)]
 
     if not (os.path.exists(DEFAULT_EMBEDDING_ONNX_PATH) and candidates):
-        _EMBEDDING_STACK_ERROR = (
-            f"missing onnx={DEFAULT_EMBEDDING_ONNX_PATH}({os.path.exists(DEFAULT_EMBEDDING_ONNX_PATH)}) "
-            f"clf_candidates={len(candidates)} cwd={os.getcwd()}"
-        )
+        if _EMB_ONNX_DOWNLOAD["running"]:
+            _EMBEDDING_STACK_ERROR = "downloading_onnx"
+        elif _EMB_ONNX_DOWNLOAD["error"] and not os.path.exists(DEFAULT_EMBEDDING_ONNX_PATH):
+            _EMBEDDING_STACK_ERROR = f"onnx_download_failed {_EMB_ONNX_DOWNLOAD['error']}"
+        else:
+            _EMBEDDING_STACK_ERROR = (
+                f"missing onnx={DEFAULT_EMBEDDING_ONNX_PATH}({os.path.exists(DEFAULT_EMBEDDING_ONNX_PATH)}) "
+                f"clf_candidates={len(candidates)} cwd={os.getcwd()}"
+            )
         logging.warning("embedding_stack_missing %s", _EMBEDDING_STACK_ERROR)
         return None
 
@@ -185,12 +239,25 @@ def embedding_stack_status():
     return "ok" if _EMBEDDING_STACK_ERROR is None else _EMBEDDING_STACK_ERROR
 
 
+_CLIP_NORM = "clip" in os.path.basename(DEFAULT_EMBEDDING_ONNX_PATH).lower()
+if _CLIP_NORM:
+    _EMB_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
+    _EMB_STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
+else:
+    _EMB_MEAN = np.array([0.5, 0.5, 0.5], dtype=np.float32)
+    _EMB_STD = np.array([0.5, 0.5, 0.5], dtype=np.float32)
+
+
+def _norm_arr(arr: np.ndarray) -> np.ndarray:
+    return (arr - _EMB_MEAN) / _EMB_STD
+
+
 def _preprocess_224_rgb(image_path: str, Image):
     with Image.open(image_path) as im:
         im = im.convert("RGB")
         im = im.resize((224, 224))
         arr = np.asarray(im).astype(np.float32) / 255.0
-        arr = (arr - 0.5) / 0.5
+        arr = _norm_arr(arr)
         arr = np.transpose(arr, (2, 0, 1))
         return np.expand_dims(arr, axis=0)
 
@@ -236,7 +303,7 @@ def predict_embedding_p_ai_pil(image):
         return None
     im = image.convert("RGB").resize((224, 224))
     arr = np.asarray(im).astype(np.float32) / 255.0
-    arr = (arr - 0.5) / 0.5
+    arr = _norm_arr(arr)
     arr = np.transpose(arr, (2, 0, 1))
     inp = np.expand_dims(arr, axis=0)
     emb = np.asarray(session.run(None, {session.get_inputs()[0].name: inp})[0])
