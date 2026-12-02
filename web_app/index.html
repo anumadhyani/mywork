@@ -33,19 +33,24 @@
 
     <main>
       <section id="authPanel" class="auth-panel">
-        <div class="auth-card">
-          <div class="auth-icon">AI</div>
-          <h2>Sign in to analyze images</h2>
-          <p>Use your Google account or an API key to start an analysis session.</p>
-          <div id="googleButton" class="google-button"></div>
-          <p id="authMessage" class="auth-message"></p>
-          <details class="api-key-details">
-            <summary>Use an API key instead</summary>
-            <div class="api-key-row">
-              <input id="apiKeyInput" type="password" placeholder="mw_live_..." autocomplete="off" />
-              <button id="apiKeyButton" type="button">Continue</button>
-            </div>
-          </details>
+        <div class="splash-left">
+          <div class="auth-card">
+            <div class="auth-icon">AI</div>
+            <h2>Sign in to analyze images</h2>
+            <p>Use your Google account or an API key to start an analysis session.</p>
+            <div id="googleButton" class="google-button"></div>
+            <p id="authMessage" class="auth-message"></p>
+            <details class="api-key-details">
+              <summary>Use an API key instead</summary>
+              <div class="api-key-row">
+                <input id="apiKeyInput" type="password" placeholder="mw_live_..." autocomplete="off" />
+                <button id="apiKeyButton" type="button">Continue</button>
+              </div>
+            </details>
+          </div>
+        </div>
+        <div class="splash-right">
+          <div class="splash-brand">Trutyam</div>
         </div>
       </section>
 

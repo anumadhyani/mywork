@@ -192,11 +192,32 @@ main {
 }
 
 .auth-panel {
+  display: flex;
+  flex: 1;
+  min-height: calc(100vh - 82px);
+}
+
+.splash-left {
   align-items: center;
   display: flex;
   flex: 1;
   justify-content: center;
-  padding: 40px 24px;
+  padding: 48px 32px;
+}
+
+.splash-right {
+  align-items: center;
+  background: #dbeafe;
+  display: flex;
+  flex: 1;
+  justify-content: center;
+}
+
+.splash-brand {
+  color: #0b3d91;
+  font-size: clamp(48px, 7vw, 96px);
+  font-weight: 800;
+  letter-spacing: -0.03em;
 }
 
 .auth-card {
@@ -958,5 +979,13 @@ main {
   .summary {
     grid-template-columns: repeat(2, 1fr);
     width: 100%;
+  }
+
+  .auth-panel {
+    flex-direction: column;
+  }
+
+  .splash-right {
+    min-height: 32vh;
   }
 }
