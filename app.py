@@ -1384,6 +1384,8 @@ def _ensure_auth_schema():
             """
         )
         cur.execute("CREATE INDEX IF NOT EXISTS idx_api_keys_plan_id ON api_keys(plan_id)")
+        cur.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS owner_email TEXT")
+        cur.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS request_id BIGINT")
 
         cur.execute("SELECT id FROM plans WHERE code = %s", ("free",))
         if cur.fetchone() is None:
@@ -1860,7 +1862,7 @@ def admin_list_api_keys():
         cur = conn.cursor()
         cur.execute(
             """
-            SELECT k.id, k.key_prefix, k.label, p.code, k.created_at, k.revoked_at, k.expires_at
+            SELECT k.id, k.key_prefix, k.label, p.code, k.created_at, k.revoked_at, k.expires_at, k.owner_email, k.request_id
             FROM api_keys k
             JOIN plans p ON p.id = k.plan_id
             ORDER BY k.id DESC
@@ -1877,6 +1879,8 @@ def admin_list_api_keys():
                 "created_at": r[4].isoformat() if hasattr(r[4], "isoformat") else str(r[4]),
                 "revoked_at": (r[5].isoformat() if (r[5] is not None and hasattr(r[5], "isoformat")) else (str(r[5]) if r[5] is not None else None)),
                 "expires_at": (r[6].isoformat() if (r[6] is not None and hasattr(r[6], "isoformat")) else (str(r[6]) if r[6] is not None else None)),
+                "owner_email": r[7],
+                "request_id": r[8],
             }
             for r in rows
         ]
@@ -1901,6 +1905,13 @@ def admin_create_api_key():
     label = (body.get("label") or "").strip() or None
     plan_code = (body.get("plan") or "free").strip().lower()
     expires_at = body.get("expires_at")
+    owner_email = (body.get("owner_email") or body.get("email") or "").strip().lower() or None
+    request_id = body.get("request_id")
+    if request_id is not None:
+        try:
+            request_id = int(request_id)
+        except (TypeError, ValueError):
+            return jsonify({"status": "failure", "error": "Invalid request_id"}), 400
 
     expires_dt = None
     if isinstance(expires_at, str) and expires_at.strip():
@@ -1925,17 +1936,28 @@ def admin_create_api_key():
             return jsonify({"status": "failure", "error": "Unknown plan"}), 400
         plan_id = int(prow[0])
 
+        if request_id is not None:
+            _ensure_api_key_requests_schema()
+            cur.execute("SELECT email, status FROM api_key_requests WHERE id = %s", (request_id,))
+            req_row = cur.fetchone()
+            if not req_row:
+                return jsonify({"status": "failure", "error": "Unknown request_id"}), 400
+            if not owner_email:
+                owner_email = (req_row[0] or "").strip().lower() or None
+
         cur.execute(
             """
-            INSERT INTO api_keys (key_prefix, key_hash, hmac_version, label, plan_id, created_at, revoked_at, expires_at)
-            VALUES (%s, %s, %s, %s, %s, %s, NULL, %s)
+            INSERT INTO api_keys (key_prefix, key_hash, hmac_version, label, plan_id, created_at, revoked_at, expires_at, owner_email, request_id)
+            VALUES (%s, %s, %s, %s, %s, %s, NULL, %s, %s, %s)
             RETURNING id
             """,
-            (prefix, key_hash, 1, label, plan_id, datetime.now(timezone.utc), expires_dt),
+            (prefix, key_hash, 1, label, plan_id, datetime.now(timezone.utc), expires_dt, owner_email, request_id),
         )
         new_id = int(cur.fetchone()[0])
+        if request_id is not None:
+            cur.execute("UPDATE api_key_requests SET status = 'fulfilled' WHERE id = %s", (request_id,))
         conn.commit()
-        _admin_audit("api_key_created", {"api_key_id": new_id, "plan": plan_code, "label": label, "expires_at": expires_at})
+        _admin_audit("api_key_created", {"api_key_id": new_id, "plan": plan_code, "label": label, "expires_at": expires_at, "owner_email": owner_email, "request_id": request_id})
         return jsonify(
             {
                 "status": "success",
@@ -1943,6 +1965,8 @@ def admin_create_api_key():
                 "api_key": raw_key,
                 "key_prefix": prefix,
                 "plan": plan_code,
+                "owner_email": owner_email,
+                "request_id": request_id,
             }
         )
     finally:
@@ -1988,7 +2012,7 @@ def admin_rotate_api_key(api_key_id: int):
         try:
             cur.execute(
                 """
-                SELECT plan_id, label, revoked_at, expires_at
+                SELECT plan_id, label, revoked_at, expires_at, owner_email, request_id
                 FROM api_keys
                 WHERE id = %s
                 FOR UPDATE
@@ -1999,18 +2023,18 @@ def admin_rotate_api_key(api_key_id: int):
             if not row:
                 conn.rollback()
                 return jsonify({"status": "failure", "error": "Not found"}), 404
-            plan_id, label, revoked_at, expires_at = row
+            plan_id, label, revoked_at, expires_at, owner_email, request_id = row
             if revoked_at is not None:
                 conn.rollback()
                 return jsonify({"status": "failure", "error": "Already revoked"}), 400
 
             cur.execute(
                 """
-                INSERT INTO api_keys (key_prefix, key_hash, hmac_version, label, plan_id, created_at, revoked_at, expires_at)
-                VALUES (%s, %s, %s, %s, %s, %s, NULL, %s)
+                INSERT INTO api_keys (key_prefix, key_hash, hmac_version, label, plan_id, created_at, revoked_at, expires_at, owner_email, request_id)
+                VALUES (%s, %s, %s, %s, %s, %s, NULL, %s, %s, %s)
                 RETURNING id
                 """,
-                (prefix, key_hash, 1, label, int(plan_id), datetime.now(timezone.utc), expires_at),
+                (prefix, key_hash, 1, label, int(plan_id), datetime.now(timezone.utc), expires_at, owner_email, request_id),
             )
             new_id = int(cur.fetchone()[0])
 
