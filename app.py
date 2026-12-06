@@ -1553,7 +1553,7 @@ def admin_dashboard():
             total_errors = cur.fetchone()[0]
             cur.execute(
                 """
-                SELECT ts_utc, name, email, COALESCE(company, '') AS company,
+                SELECT id, ts_utc, name, email, COALESCE(company, '') AS company,
                        COALESCE(use_case, '') AS use_case, status
                 FROM api_key_requests
                 ORDER BY id DESC
@@ -1562,8 +1562,9 @@ def admin_dashboard():
             )
             key_requests = [
                 {
-                    "ts_utc": r[0].isoformat() if hasattr(r[0], "isoformat") else str(r[0]),
-                    "name": r[1], "email": r[2], "company": r[3], "use_case": r[4], "status": r[5],
+                    "id": r[0],
+                    "ts_utc": r[1].isoformat() if hasattr(r[1], "isoformat") else str(r[1]),
+                    "name": r[2], "email": r[3], "company": r[4], "use_case": r[5], "status": r[6],
                 }
                 for r in cur.fetchall()
             ]
@@ -1663,7 +1664,7 @@ def admin_dashboard():
             total_errors = conn.execute("SELECT COUNT(*) AS c FROM analysis_results WHERE status = 'failure'").fetchone()["c"]
             key_requests = conn.execute(
                 """
-                SELECT ts_utc, name, email, COALESCE(company, '') AS company,
+                SELECT id, ts_utc, name, email, COALESCE(company, '') AS company,
                        COALESCE(use_case, '') AS use_case, status
                 FROM api_key_requests
                 ORDER BY id DESC
@@ -1736,6 +1737,7 @@ def admin_dashboard():
     request_rows = "".join(
         [
             "<tr>"
+            f"<td>{_get(r, 'id') or ''}</td>"
             f"<td>{esc(_get(r, 'ts_utc') or '')}</td>"
             f"<td>{esc(_get(r, 'name') or '')}</td>"
             f"<td>{esc(_get(r, 'email') or '')}</td>"
@@ -1745,7 +1747,7 @@ def admin_dashboard():
             "</tr>"
             for r in key_requests
         ]
-    ) or "<tr><td colspan='6' class='muted'>No API key requests yet</td></tr>"
+    ) or "<tr><td colspan='7' class='muted'>No API key requests yet</td></tr>"
 
     html = f"""<!doctype html>
 <html lang=\"en\">
@@ -1781,7 +1783,7 @@ def admin_dashboard():
     <div class=\"card\" style=\"margin-bottom:12px\">
       <h2>API key requests</h2>
       <table>
-        <thead><tr><th>Time (UTC)</th><th>Name</th><th>Email</th><th>Company</th><th>Use case</th><th>Status</th></tr></thead>
+        <thead><tr><th>ID</th><th>Time (UTC)</th><th>Name</th><th>Email</th><th>Company</th><th>Use case</th><th>Status</th></tr></thead>
         <tbody>
           {request_rows}
         </tbody>
