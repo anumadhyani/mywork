@@ -1,0 +1,259 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Truthlens API",
+    "description": "AI-image detection and C2PA provenance checks. POST an image, get a JSON verdict. API keys are issued on request during beta.",
+    "version": "1.0.0"
+  },
+  "servers": [
+    { "url": "https://mywork-production.up.railway.app" }
+  ],
+  "security": [{ "ApiKeyAuth": [] }],
+  "paths": {
+    "/api/ai-detect": {
+      "post": {
+        "summary": "Detect whether an image is AI-generated",
+        "operationId": "aiDetect",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["file"],
+                "properties": {
+                  "file": { "type": "string", "format": "binary", "description": "Image file (PNG, JPEG, WebP, ...)" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Detection verdict",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DetectResponse" },
+                "example": {
+                  "status": "success",
+                  "prediction": "This image is likely AI-generated.",
+                  "band": "likely_ai",
+                  "p_ai": 0.94,
+                  "confidence": { "real": 0.06, "fake": 0.94 },
+                  "uncertain": false
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/api/c2pa": {
+      "post": {
+        "summary": "Read C2PA content credentials / provenance manifests",
+        "operationId": "c2paRead",
+        "parameters": [
+          {
+            "name": "verify",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean", "default": false },
+            "description": "Verify C2PA signature chains"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["file"],
+                "properties": {
+                  "file": { "type": "string", "format": "binary" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "C2PA credentials result",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/C2paResponse" },
+                "example": {
+                  "status": "success",
+                  "credentials_found": true,
+                  "result_band": "credentials_found",
+                  "origin": "Adobe Firefly",
+                  "source": "Adobe Firefly",
+                  "ai_provenance": true,
+                  "actions": ["c2pa.created"],
+                  "digital_source_types": ["trainedAlgorithmicMedia"],
+                  "c2pa": {}
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/api/ai-heatmap": {
+      "post": {
+        "summary": "Occlusion-sensitivity heatmap for the AI score",
+        "operationId": "aiHeatmap",
+        "description": "Slower than /api/ai-detect (multiple seconds). Intended for per-image inspection, not bulk pipelines.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["file"],
+                "properties": {
+                  "file": { "type": "string", "format": "binary" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Heatmap result",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/HeatmapResponse" },
+                "example": {
+                  "status": "success",
+                  "method": "occlusion_sensitivity",
+                  "caveat": "Highlights regions that most influence the AI score; not proof of edited areas.",
+                  "p_ai": 0.94,
+                  "grid_size": 8,
+                  "width": 1024,
+                  "height": 768,
+                  "peak_drop": 0.31,
+                  "overlay_png_b64": "iVBORw0KGgo...",
+                  "top_regions": [{ "row": 2, "col": 5, "box": [640, 192, 768, 288], "importance": 0.31 }]
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/ServerError" },
+          "503": {
+            "description": "Embedding backend unavailable",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "ApiKeyAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key",
+        "description": "API key (mw_live_...) issued by Truthlens"
+      }
+    },
+    "schemas": {
+      "DetectResponse": {
+        "type": "object",
+        "properties": {
+          "status": { "type": "string", "enum": ["success"] },
+          "prediction": { "type": "string", "description": "Human-readable verdict" },
+          "band": { "type": "string", "enum": ["ai", "likely_ai", "uncertain", "likely_real", "real"] },
+          "p_ai": { "type": ["number", "null"], "description": "Calibrated probability the image is AI-generated (0-1)" },
+          "confidence": {
+            "type": ["object", "null"],
+            "properties": {
+              "real": { "type": "number" },
+              "fake": { "type": "number" }
+            }
+          },
+          "uncertain": { "type": "boolean" }
+        }
+      },
+      "C2paResponse": {
+        "type": "object",
+        "properties": {
+          "status": { "type": "string", "enum": ["success"] },
+          "credentials_found": { "type": "boolean" },
+          "result_band": { "type": "string" },
+          "origin": { "type": ["string", "null"] },
+          "source": { "type": ["string", "null"] },
+          "ai_provenance": { "type": "boolean", "description": "True when credentials identify a known AI generator or AI digital-source type" },
+          "actions": { "type": "array", "items": { "type": "string" } },
+          "digital_source_types": { "type": "array", "items": { "type": "string" } },
+          "c2pa": { "type": "object", "description": "Raw parsed manifest store" }
+        }
+      },
+      "HeatmapResponse": {
+        "type": "object",
+        "properties": {
+          "status": { "type": "string", "enum": ["success"] },
+          "method": { "type": "string" },
+          "caveat": { "type": "string" },
+          "p_ai": { "type": ["number", "null"] },
+          "grid_size": { "type": "integer" },
+          "width": { "type": "integer" },
+          "height": { "type": "integer" },
+          "peak_drop": { "type": "number" },
+          "overlay_png_b64": { "type": ["string", "null"], "description": "Base64 PNG heatmap overlay" },
+          "top_regions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "row": { "type": "integer" },
+                "col": { "type": "integer" },
+                "box": { "type": "array", "items": { "type": "integer" } },
+                "importance": { "type": "number" }
+              }
+            }
+          }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "properties": {
+          "status": { "type": "string", "enum": ["failure"] },
+          "error": { "type": "string" }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Missing or empty file field",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "Unauthorized": {
+        "description": "Missing, malformed, revoked, or expired API key",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "RateLimited": {
+        "description": "Rate limit exceeded — check Retry-After header",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "ServerError": {
+        "description": "Analysis failed",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      }
+    }
+  }
+}

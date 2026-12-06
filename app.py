@@ -1974,6 +1974,21 @@ def pricing_page():
     return response
 
 
+@app.get("/developers")
+def developers_page():
+    response = send_from_directory(_WEB_APP_DIR, "developers.html", max_age=0)
+    response.headers["Cache-Control"] = "no-store, must-revalidate"
+    return response
+
+
+@app.get("/openapi.json")
+@limiter.exempt
+def openapi_spec():
+    response = send_from_directory(_WEB_APP_DIR, "openapi.json", max_age=0)
+    response.headers["Cache-Control"] = "no-store, must-revalidate"
+    return response
+
+
 @app.get("/web-config")
 def web_config():
     return jsonify({"google_client_id": _WEB_GOOGLE_CLIENT_ID})
@@ -2818,20 +2833,24 @@ def api_ai_detect():
         if band in {"uncertain", "likely_real", "real"}:
             prediction_label = "No strong AI signals detected"
 
-        return jsonify(
-            {
-                "status": "success",
-                "prediction": prediction_label,
-                "confidence": confidence,
-                # --- Debug fields (safe for clients; no secrets) ---
-                "band": band,
-                "uncertain": result.get("uncertain"),
-                "backend": result.get("backend"),
-                "pred": result.get("pred"),
-                "proba": proba,
-                "p_ai": p_ai,
-            }
-        )
+        payload = {
+            "status": "success",
+            "prediction": prediction_label,
+            "confidence": confidence,
+            "band": band,
+            "p_ai": p_ai,
+            "uncertain": result.get("uncertain"),
+        }
+        if not getattr(g, "api_key_id", None):
+            # --- Debug fields (first-party web app only; not part of the public v1 contract) ---
+            payload.update(
+                {
+                    "backend": result.get("backend"),
+                    "pred": result.get("pred"),
+                    "proba": proba,
+                }
+            )
+        return jsonify(payload)
     except Exception as e:
         _record_analysis_result("ai_detect", tmp_path, error=e, file_mime=f.mimetype)
         return jsonify({"error": f"AI Detection failed: {str(e)}", "status": "failure"}), 500

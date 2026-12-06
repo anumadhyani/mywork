@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Developers — Truthlens</title>
+  <style>
+    :root { --accent: #4f7cff; --text: #0f172a; --muted: #64748b; --border: #e2e8f0; }
+    * { box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; color: var(--text); background: #f8fafc; }
+    .wrap { max-width: 900px; margin: 0 auto; padding: 48px 24px; }
+    a { color: var(--accent); }
+    h1 { margin: 0 0 8px; font-size: 32px; }
+    h2 { border-bottom: 1px solid var(--border); font-size: 20px; margin: 40px 0 14px; padding-bottom: 8px; }
+    h3 { font-size: 15px; margin: 24px 0 8px; }
+    .sub { color: var(--muted); margin: 0 0 40px; }
+    p, li { color: var(--muted); line-height: 1.7; }
+    code { background: #eef2f7; border-radius: 4px; font-size: 13px; padding: 2px 5px; }
+    pre { background: #0f172a; border-radius: 10px; color: #e2e8f0; font-size: 13px; line-height: 1.6; overflow-x: auto; padding: 16px 18px; }
+    pre code { background: none; color: inherit; padding: 0; }
+    table { border-collapse: collapse; font-size: 14px; margin: 12px 0; width: 100%; }
+    th, td { border: 1px solid var(--border); padding: 10px 12px; text-align: left; vertical-align: top; }
+    th { background: #fff; }
+    td { background: #fff; color: var(--muted); }
+    .method { background: var(--accent); border-radius: 6px; color: #fff; font-size: 12px; font-weight: 700; padding: 3px 8px; }
+    .endpoint { font-weight: 600; }
+    .back { display: inline-block; margin-bottom: 28px; text-decoration: none; }
+    .brand { align-items: baseline; display: flex; gap: 8px; margin-bottom: 10px; }
+    .brand-name { color: #0b3d91; font-size: 22px; font-weight: 800; letter-spacing: -0.02em; }
+    .brand-sub { color: var(--muted); font-size: 12px; font-weight: 500; }
+    .note { background: #fff; border: 1px solid var(--border); border-radius: 14px; color: var(--muted); margin-top: 28px; padding: 20px 24px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="brand"><span class="brand-name">Truthlens</span><span class="brand-sub">by Trutyam</span></div>
+    <a class="back" href="/">&larr; Back to Truthlens</a>
+    <h1>Developer API</h1>
+    <p class="sub">Integrate AI-image detection and provenance checks into your own pipelines.</p>
+
+    <h2>Getting started</h2>
+    <p>
+      The Truthlens API is a simple REST API: POST an image file, get a JSON verdict.
+      All endpoints are served from <code>https://mywork-production.up.railway.app</code>.
+    </p>
+    <p>
+      <strong>Getting an API key:</strong> during the beta, keys are issued on request.
+      Contact the Truthlens team to get a <code>mw_live_...</code> key bound to a plan.
+    </p>
+
+    <h2>Authentication</h2>
+    <p>Send your API key on every request via the <code>X-API-Key</code> header:</p>
+    <pre><code>X-API-Key: mw_live_xxxxxxxxxxxxxxxx</code></pre>
+    <p>Requests without a valid key receive <code>401 {"error": "unauthorized"}</code>.</p>
+
+    <h2>Endpoints</h2>
+    <table>
+      <tr><th>Endpoint</th><th>Purpose</th></tr>
+      <tr>
+        <td><span class="method">POST</span> <span class="endpoint">/api/ai-detect</span></td>
+        <td>Detect whether an image is AI-generated. Returns a label, band, and calibrated probability.</td>
+      </tr>
+      <tr>
+        <td><span class="method">POST</span> <span class="endpoint">/api/c2pa</span></td>
+        <td>Read C2PA content credentials / provenance manifests embedded in the image.</td>
+      </tr>
+      <tr>
+        <td><span class="method">POST</span> <span class="endpoint">/api/ai-heatmap</span></td>
+        <td>Generate an occlusion-sensitivity heatmap highlighting regions driving the AI score. Slower — intended for per-image inspection, not bulk pipelines.</td>
+      </tr>
+    </table>
+    <p>
+      All endpoints accept <code>multipart/form-data</code> with a single <code>file</code> field containing the image
+      (PNG, JPEG, WebP, or other browser-supported formats).
+    </p>
+
+    <h2>POST /api/ai-detect</h2>
+    <p>Detects whether an image is AI-generated.</p>
+    <h3>Request</h3>
+    <pre><code>curl -X POST https://mywork-production.up.railway.app/api/ai-detect \
+  -H "X-API-Key: mw_live_xxxxxxxxxxxxxxxx" \
+  -F "file=@image.jpg"</code></pre>
+    <h3>Response — stable v1 fields</h3>
+    <pre><code>{
+  "status": "success",
+  "prediction": "This image is likely AI-generated.",
+  "band": "likely_ai",
+  "p_ai": 0.94,
+  "confidence": { "real": 0.06, "fake": 0.94 },
+  "uncertain": false
+}</code></pre>
+    <table>
+      <tr><th>Field</th><th>Meaning</th></tr>
+      <tr><td><code>prediction</code></td><td>Human-readable verdict. Either an AI verdict or <code>"No strong AI signals detected"</code> for real/uncertain bands.</td></tr>
+      <tr><td><code>band</code></td><td>Decision band: <code>ai</code>, <code>likely_ai</code>, <code>uncertain</code>, <code>likely_real</code>, or <code>real</code>.</td></tr>
+      <tr><td><code>p_ai</code></td><td>Calibrated probability that the image is AI-generated (0–1). <code>null</code> if unavailable.</td></tr>
+      <tr><td><code>confidence</code></td><td>Class probabilities: <code>{ "real": p, "fake": p }</code>. <code>null</code> if unavailable.</td></tr>
+      <tr><td><code>uncertain</code></td><td><code>true</code> when the score sits inside the uncertain band — the model is not confident either way.</td></tr>
+    </table>
+    <p>
+      These six fields are the <strong>stable contract</strong>: they will not be renamed or removed without a versioned change.
+      Any additional fields in the response are internal diagnostics and may change without notice.
+    </p>
+
+    <h3>Python</h3>
+    <pre><code>import requests
+
+resp = requests.post(
+    "https://mywork-production.up.railway.app/api/ai-detect",
+    headers={"X-API-Key": "mw_live_xxxxxxxxxxxxxxxx"},
+    files={"file": open("image.jpg", "rb")},
+    timeout=60,
+)
+verdict = resp.json()
+print(verdict["band"], verdict["p_ai"])</code></pre>
+
+    <h3>JavaScript</h3>
+    <pre><code>const form = new FormData();
+form.append("file", fileInput.files[0]);
+
+const resp = await fetch("https://mywork-production.up.railway.app/api/ai-detect", {
+  method: "POST",
+  headers: { "X-API-Key": "mw_live_xxxxxxxxxxxxxxxx" },
+  body: form,
+});
+const verdict = await resp.json();</code></pre>
+
+    <h2>POST /api/c2pa</h2>
+    <p>
+      Reads C2PA content credentials. Pass <code>?verify=true</code> to also verify signature chains.
+    </p>
+    <pre><code>curl -X POST "https://mywork-production.up.railway.app/api/c2pa?verify=true" \
+  -H "X-API-Key: mw_live_xxxxxxxxxxxxxxxx" \
+  -F "file=@image.jpg"</code></pre>
+    <pre><code>{
+  "status": "success",
+  "credentials_found": true,
+  "result_band": "credentials_found",
+  "origin": "Adobe Firefly",
+  "source": "Adobe Firefly",
+  "ai_provenance": true,
+  "actions": ["c2pa.created"],
+  "digital_source_types": ["trainedAlgorithmicMedia"],
+  "c2pa": { "...": "raw manifest details" }
+}</code></pre>
+    <p>
+      <code>ai_provenance</code> is <code>true</code> when the credentials identify a known AI generator or an
+      AI digital-source type. <code>c2pa</code> contains the raw parsed manifest store for integrations that
+      need the full claim set.
+    </p>
+
+    <h2>POST /api/ai-heatmap</h2>
+    <p>
+      Returns an occlusion-sensitivity heatmap: a base64 PNG overlay plus the grid cells that most influenced
+      the AI score. Computationally heavier — expect several seconds per image.
+    </p>
+    <pre><code>{
+  "status": "success",
+  "method": "occlusion_sensitivity",
+  "p_ai": 0.94,
+  "grid_size": 8,
+  "width": 1024,
+  "height": 768,
+  "peak_drop": 0.31,
+  "overlay_png_b64": "iVBORw0KGgo...",
+  "top_regions": [{ "row": 2, "col": 5, "box": [640, 192, 768, 288], "importance": 0.31 }]
+}</code></pre>
+    <p>
+      Returns <code>503</code> when the embedding backend is unavailable. The caveat field is a reminder:
+      the heatmap highlights regions influencing the score — it is not proof of edited areas.
+    </p>
+
+    <h2>Errors</h2>
+    <table>
+      <tr><th>Status</th><th>Meaning</th></tr>
+      <tr><td><code>400</code></td><td>Missing or empty <code>file</code> field.</td></tr>
+      <tr><td><code>401</code></td><td>Missing, malformed, revoked, or expired API key.</td></tr>
+      <tr><td><code>429</code></td><td>Rate limit exceeded. Check the <code>Retry-After</code> header.</td></tr>
+      <tr><td><code>500</code></td><td>Analysis failed — response includes an <code>error</code> message.</td></tr>
+      <tr><td><code>503</code></td><td>Backend model unavailable (heatmap only).</td></tr>
+    </table>
+    <p>Error responses always use <code>{"status": "failure", "error": "..."}</code>.</p>
+
+    <h2>Rate limits</h2>
+    <p>
+      Each API key carries a plan with daily, hourly, and per-second burst limits.
+      A separate per-IP safety limit also applies. Exceeding either returns <code>429</code>
+      with a <code>Retry-After</code> header — back off and retry. Need a higher plan? Contact us.
+    </p>
+
+    <h2>OpenAPI</h2>
+    <p>
+      A machine-readable OpenAPI 3 spec is available at
+      <a href="/openapi.json"><code>/openapi.json</code></a> — import it into Postman, Insomnia,
+      or your codegen toolchain.
+    </p>
+
+    <div class="note">
+      <strong>Versioning:</strong> the response fields documented above are the stable v1 contract.
+      Diagnostic fields returned to first-party clients (internal model names, raw probability arrays)
+      are not part of this contract and may change without notice.
+    </div>
+  </div>
+</body>
+</html>
