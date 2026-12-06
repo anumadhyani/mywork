@@ -29,6 +29,12 @@
     .brand-name { color: #0b3d91; font-size: 22px; font-weight: 800; letter-spacing: -0.02em; }
     .brand-sub { color: var(--muted); font-size: 12px; font-weight: 500; }
     .note { background: #fff; border: 1px solid var(--border); border-radius: 14px; color: var(--muted); margin-top: 28px; padding: 20px 24px; }
+    .form-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); margin: 14px 0 12px; }
+    .request-form input, .request-form textarea { border: 1px solid var(--border); border-radius: 8px; font: inherit; padding: 10px 12px; width: 100%; }
+    .request-form textarea { margin-bottom: 12px; resize: vertical; }
+    .request-form button { background: var(--accent); border: none; border-radius: 8px; color: #fff; cursor: pointer; font-weight: 600; padding: 10px 20px; }
+    .request-form button:disabled { opacity: .6; }
+    .form-msg { font-size: 13px; margin: 10px 0 0; }
   </style>
 </head>
 <body>
@@ -45,8 +51,18 @@
     </p>
     <p>
       <strong>Getting an API key:</strong> during the beta, keys are issued on request.
-      Contact the Truthlens team to get a <code>mw_live_...</code> key bound to a plan.
+      Tell us who you are and what you're building — we'll mint a <code>mw_live_...</code> key for you.
     </p>
+    <form id="keyRequestForm" class="request-form">
+      <div class="form-grid">
+        <input id="krName" required maxlength="200" placeholder="Your name" autocomplete="name" />
+        <input id="krEmail" required type="email" maxlength="320" placeholder="Work email" autocomplete="email" />
+        <input id="krCompany" maxlength="200" placeholder="Company (optional)" autocomplete="organization" />
+      </div>
+      <textarea id="krUseCase" rows="3" maxlength="2000" placeholder="What are you building? (optional)"></textarea>
+      <button type="submit" id="krSubmit">Request API access</button>
+      <p id="krMsg" class="form-msg"></p>
+    </form>
 
     <h2>Authentication</h2>
     <p>Send your API key on every request via the <code>X-API-Key</code> header:</p>
@@ -201,5 +217,42 @@ const verdict = await resp.json();</code></pre>
       are not part of this contract and may change without notice.
     </div>
   </div>
+  <script>
+    const krForm = document.getElementById("keyRequestForm");
+    krForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msg = document.getElementById("krMsg");
+      const btn = document.getElementById("krSubmit");
+      btn.disabled = true;
+      msg.style.color = "";
+      msg.textContent = "";
+      try {
+        const resp = await fetch("/public/api-key-request", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: document.getElementById("krName").value,
+            email: document.getElementById("krEmail").value,
+            company: document.getElementById("krCompany").value,
+            use_case: document.getElementById("krUseCase").value,
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data.status === "success") {
+          msg.style.color = "#16a34a";
+          msg.textContent = "Request received — we'll be in touch with your key.";
+          krForm.reset();
+        } else {
+          msg.style.color = "#dc2626";
+          msg.textContent = data.error || "Request failed — please try again later.";
+        }
+      } catch {
+        msg.style.color = "#dc2626";
+        msg.textContent = "Network error — please try again.";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
 </body>
 </html>

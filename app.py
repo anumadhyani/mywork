@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import re
 import secrets
 import sqlite3
 import tempfile
@@ -74,6 +75,8 @@ _WEB_GOOGLE_CLIENT_ID = os.getenv(
 
 _API_IP_SAFETY_LIMIT = os.getenv("API_IP_SAFETY_LIMIT", "60 per minute")
 _PUBLIC_C2PA_IP_LIMIT = os.getenv("PUBLIC_C2PA_IP_LIMIT", "15 per minute")
+_PUBLIC_REQUEST_LIMIT = os.getenv("PUBLIC_REQUEST_LIMIT", "5 per hour")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _JWT_DAILY_LIMIT = int(os.getenv("JWT_DAILY_LIMIT", "500"))
 _JWT_HOURLY_LIMIT = int(os.getenv("JWT_HOURLY_LIMIT", "120"))
 _JWT_BURST_PER_SECOND = int(os.getenv("JWT_BURST_PER_SECOND", "3"))
@@ -612,6 +615,49 @@ def _maybe_cleanup_analytics():
         pass
 
     _analytics_last_cleanup_ts = now
+
+
+def _ensure_api_key_requests_schema():
+    if _DATABASE_URL:
+        conn = _pg_conn()
+        try:
+            conn.cursor().execute(
+                """
+                CREATE TABLE IF NOT EXISTS api_key_requests (
+                  id BIGSERIAL PRIMARY KEY,
+                  ts_utc TIMESTAMPTZ NOT NULL,
+                  name TEXT,
+                  email TEXT NOT NULL,
+                  company TEXT,
+                  use_case TEXT,
+                  ip TEXT,
+                  status TEXT NOT NULL DEFAULT 'pending'
+                )
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    else:
+        conn = _sqlite_conn()
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS api_key_requests (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  ts_utc TEXT NOT NULL,
+                  name TEXT,
+                  email TEXT NOT NULL,
+                  company TEXT,
+                  use_case TEXT,
+                  ip TEXT,
+                  status TEXT NOT NULL DEFAULT 'pending'
+                )
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def _ensure_analytics_schema():
@@ -1376,6 +1422,7 @@ def admin_dashboard():
     _ensure_payments_schema()
     _ensure_feedback_schema()
     _ensure_consent_schema()
+    _ensure_api_key_requests_schema()
     if _DATABASE_URL:
         conn = _pg_conn()
         try:
@@ -1502,6 +1549,22 @@ def admin_dashboard():
             ]
             cur.execute("SELECT COUNT(*) FROM analysis_results WHERE status = 'failure'")
             total_errors = cur.fetchone()[0]
+            cur.execute(
+                """
+                SELECT ts_utc, name, email, COALESCE(company, '') AS company,
+                       COALESCE(use_case, '') AS use_case, status
+                FROM api_key_requests
+                ORDER BY id DESC
+                LIMIT 100
+                """
+            )
+            key_requests = [
+                {
+                    "ts_utc": r[0].isoformat() if hasattr(r[0], "isoformat") else str(r[0]),
+                    "name": r[1], "email": r[2], "company": r[3], "use_case": r[4], "status": r[5],
+                }
+                for r in cur.fetchall()
+            ]
         finally:
             conn.close()
     else:
@@ -1596,6 +1659,15 @@ def admin_dashboard():
                 """
             ).fetchall()
             total_errors = conn.execute("SELECT COUNT(*) AS c FROM analysis_results WHERE status = 'failure'").fetchone()["c"]
+            key_requests = conn.execute(
+                """
+                SELECT ts_utc, name, email, COALESCE(company, '') AS company,
+                       COALESCE(use_case, '') AS use_case, status
+                FROM api_key_requests
+                ORDER BY id DESC
+                LIMIT 100
+                """
+            ).fetchall()
         finally:
             conn.close()
 
@@ -1659,6 +1731,19 @@ def admin_dashboard():
             for r in errors
         ]
     ) or "<tr><td colspan='5' class='muted'>No errors recorded</td></tr>"
+    request_rows = "".join(
+        [
+            "<tr>"
+            f"<td>{esc(_get(r, 'ts_utc') or '')}</td>"
+            f"<td>{esc(_get(r, 'name') or '')}</td>"
+            f"<td>{esc(_get(r, 'email') or '')}</td>"
+            f"<td>{esc(_get(r, 'company') or '')}</td>"
+            f"<td>{esc(_get(r, 'use_case') or '')}</td>"
+            f"<td>{esc(_get(r, 'status') or '')}</td>"
+            "</tr>"
+            for r in key_requests
+        ]
+    ) or "<tr><td colspan='6' class='muted'>No API key requests yet</td></tr>"
 
     html = f"""<!doctype html>
 <html lang=\"en\">
@@ -1689,6 +1774,16 @@ def admin_dashboard():
       <div class=\"card\"><div class=\"label\">Signed-in users</div><div class=\"value\">{signed_in_users}</div></div>
       <div class=\"card\"><div class=\"label\">Paid users</div><div class=\"value\">{paid_users}</div></div>
       <div class=\"card\"><div class=\"label\">Failed analyses</div><div class=\"value\">{total_errors}</div></div>
+    </div>
+
+    <div class=\"card\" style=\"margin-bottom:12px\">
+      <h2>API key requests</h2>
+      <table>
+        <thead><tr><th>Time (UTC)</th><th>Name</th><th>Email</th><th>Company</th><th>Use case</th><th>Status</th></tr></thead>
+        <tbody>
+          {request_rows}
+        </tbody>
+      </table>
     </div>
 
     <div class=\"card\" style=\"margin-bottom:12px\">
@@ -2323,6 +2418,39 @@ def api_c2pa():
 @limiter.limit(_PUBLIC_C2PA_IP_LIMIT, key_func=get_remote_address)
 def public_c2pa():
     return _handle_c2pa_request()
+
+
+@app.post("/public/api-key-request")
+@limiter.limit(_PUBLIC_REQUEST_LIMIT, key_func=get_remote_address)
+def public_api_key_request():
+    _ensure_api_key_requests_schema()
+    body = request.get_json(silent=True) or {}
+    name = (body.get("name") or "").strip()[:200]
+    email = (body.get("email") or "").strip().lower()[:320]
+    company = (body.get("company") or "").strip()[:200]
+    use_case = (body.get("use_case") or "").strip()[:2000]
+    if not name or not _EMAIL_RE.match(email):
+        return jsonify({"status": "failure", "error": "Name and a valid email are required"}), 400
+
+    ph = "%s" if _DATABASE_URL else "?"
+    conn = _pg_conn() if _DATABASE_URL else _sqlite_conn()
+    try:
+        (conn.cursor() if _DATABASE_URL else conn).execute(
+            f"INSERT INTO api_key_requests (ts_utc, name, email, company, use_case, ip, status) "
+            f"VALUES ({ph},{ph},{ph},{ph},{ph},{ph},'pending')",
+            (
+                datetime.now(timezone.utc).isoformat(),
+                name,
+                email,
+                company or None,
+                use_case or None,
+                get_remote_address(),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"status": "success"})
 
 
 _FREE_ANALYSIS_LIMIT = int(os.getenv("FREE_ANALYSIS_LIMIT", "5"))
