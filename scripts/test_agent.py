@@ -40,10 +40,10 @@ REAL_BANDS = {"real", "likely_real"}
 
 DEFAULT_DATASETS = [
     {
-        "name": "cifake",
-        "dataset": "dragonintelligence/CIFAKE-image-dataset",
+        "name": "hemg_ai_vs_real",
+        "dataset": "Hemg/ai-vs-real-image-detection",
         "config": "default",
-        "split": "test",
+        "split": "train",
         "label_map": {"FAKE": "ai", "REAL": "real"},
         "count": 100,
     },
@@ -54,6 +54,14 @@ DEFAULT_DATASETS = [
         "split": "test",
         "label_map": {"fake": "ai", "real": "real"},
         "count": 100,
+    },
+    {
+        "name": "openfake_reddit_supp",
+        "dataset": "ComplexDataLab/OpenFake",
+        "config": "supplement_reddit",
+        "split": "train",
+        "label_map": {"fake": "ai", "real": "real"},
+        "count": 50,
     },
 ]
 
