@@ -68,14 +68,30 @@ def _load_dataset_specs():
     return specs
 
 
-def _num_rows(spec):
+def _get_with_retry(session, url, attempts=4, backoff=3.0, **kwargs):
+    """GET with retries — the HF datasets-server returns intermittent 5xx."""
+    last = None
+    for i in range(attempts):
+        try:
+            resp = session.get(url, **kwargs)
+            resp.raise_for_status()
+            return resp
+        except Exception as e:
+            last = e
+            if i < attempts - 1:
+                time.sleep(backoff * (i + 1))
+    raise last
+
+
+def _num_rows(spec, session=None):
     try:
-        resp = requests.get(
+        sess = session or requests
+        resp = _get_with_retry(
+            sess,
             SIZE_API,
             params={"dataset": spec["dataset"], "config": spec.get("config", "default"), "split": spec["split"]},
             timeout=30,
         )
-        resp.raise_for_status()
         return int(resp.json()["size"]["split"]["num_rows"])
     except Exception:
         return None
@@ -96,15 +112,16 @@ def sample_dataset(spec, session):
     image_col = spec.get("image_col", "image")
     label_col = spec.get("label_col", "label")
     label_map = spec["label_map"]
-    count = int(spec.get("count") or SAMPLE_PER_SOURCE)
+    count_env = os.getenv("TEST_SAMPLE_PER_SOURCE")
+    count = int(count_env) if count_env else int(spec.get("count") or 100)
 
-    total = _num_rows(spec)
-    rows_resp = session.get(
+    total = _num_rows(spec, session)
+    rows_resp = _get_with_retry(
+        session,
         ROWS_API,
         params={"dataset": dataset, "config": config, "split": split, "offset": 0, "length": min(count, 100)},
         timeout=60,
     )
-    rows_resp.raise_for_status()
     payload = rows_resp.json()
     names = _class_label_names(payload, label_col)
 
@@ -125,12 +142,16 @@ def sample_dataset(spec, session):
     wanted = set(indices)
     for start, end in chunks.items():
         length = min(100, total - start)
-        resp = session.get(
-            ROWS_API,
-            params={"dataset": dataset, "config": config, "split": split, "offset": start, "length": length},
-            timeout=60,
-        )
-        resp.raise_for_status()
+        try:
+            resp = _get_with_retry(
+                session,
+                ROWS_API,
+                params={"dataset": dataset, "config": config, "split": split, "offset": start, "length": length},
+                timeout=60,
+            )
+        except Exception as e:
+            print(f"  chunk fetch failed at offset {start}: {type(e).__name__}: {e}")
+            continue
         for entry in resp.json().get("rows", []):
             idx = entry.get("row_idx")
             if idx not in wanted:
@@ -144,8 +165,10 @@ def sample_dataset(spec, session):
             src = img.get("src") if isinstance(img, dict) else None
             if not true_label or not src:
                 continue
-            img_resp = session.get(src, timeout=60)
-            img_resp.raise_for_status()
+            try:
+                img_resp = _get_with_retry(session, src, attempts=3, timeout=60)
+            except Exception:
+                continue
             yield img_resp.content, true_label
 
 
@@ -199,7 +222,7 @@ def run():
 
     specs = _load_dataset_specs()
     session = requests.Session()
-    session.headers.update({"X-API-Key": API_KEY})
+    api_headers = {"X-API-Key": API_KEY}
 
     all_records = []
     per_source = {}
@@ -215,6 +238,7 @@ def run():
                     resp = session.post(
                         f"{API_URL}/api/ai-detect",
                         files={"file": ("sample.jpg", img_bytes, "image/jpeg")},
+                        headers=api_headers,
                         timeout=TIMEOUT_S,
                     )
                     rec["latency_ms"] = int((time.time() - t0) * 1000)
@@ -251,7 +275,7 @@ def run():
     print(json.dumps(report, indent=2))
 
     try:
-        resp = session.post(f"{API_URL}/api/eval-report", json=report, timeout=30)
+        resp = session.post(f"{API_URL}/api/eval-report", json=report, headers=api_headers, timeout=30)
         print(f"report upload: {resp.status_code} {resp.text[:200]}")
     except Exception as e:
         print(f"report upload failed: {type(e).__name__}: {e}", file=sys.stderr)
