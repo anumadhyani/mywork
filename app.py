@@ -660,6 +660,59 @@ def _ensure_api_key_requests_schema():
             conn.close()
 
 
+def _ensure_eval_schema():
+    if _DATABASE_URL:
+        conn = _pg_conn()
+        try:
+            conn.cursor().execute(
+                """
+                CREATE TABLE IF NOT EXISTS eval_reports (
+                  id BIGSERIAL PRIMARY KEY,
+                  ts_utc TIMESTAMPTZ NOT NULL,
+                  agent TEXT,
+                  api_url TEXT,
+                  n_samples INTEGER,
+                  accuracy_decided DOUBLE PRECISION,
+                  accuracy_all DOUBLE PRECISION,
+                  real_fp_rate DOUBLE PRECISION,
+                  ai_recall DOUBLE PRECISION,
+                  uncertain_share DOUBLE PRECISION,
+                  errors INTEGER,
+                  latency_p95_ms INTEGER,
+                  details_json TEXT
+                )
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    else:
+        conn = _sqlite_conn()
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS eval_reports (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  ts_utc TEXT NOT NULL,
+                  agent TEXT,
+                  api_url TEXT,
+                  n_samples INTEGER,
+                  accuracy_decided REAL,
+                  accuracy_all REAL,
+                  real_fp_rate REAL,
+                  ai_recall REAL,
+                  uncertain_share REAL,
+                  errors INTEGER,
+                  latency_p95_ms INTEGER,
+                  details_json TEXT
+                )
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
 def _ensure_analytics_schema():
     if _DATABASE_URL:
         conn = _pg_conn()
@@ -1425,6 +1478,7 @@ def admin_dashboard():
     _ensure_feedback_schema()
     _ensure_consent_schema()
     _ensure_api_key_requests_schema()
+    _ensure_eval_schema()
     if _DATABASE_URL:
         conn = _pg_conn()
         try:
@@ -1568,6 +1622,23 @@ def admin_dashboard():
                 }
                 for r in cur.fetchall()
             ]
+            cur.execute(
+                """
+                SELECT ts_utc, agent, n_samples, accuracy_decided, real_fp_rate,
+                       ai_recall, uncertain_share, errors, latency_p95_ms
+                FROM eval_reports
+                ORDER BY id DESC
+                LIMIT 30
+                """
+            )
+            eval_runs = [
+                {
+                    "ts_utc": r[0].isoformat() if hasattr(r[0], "isoformat") else str(r[0]),
+                    "agent": r[1], "n": r[2], "acc": r[3], "real_fp": r[4],
+                    "recall": r[5], "uncertain": r[6], "errors": r[7], "p95": r[8],
+                }
+                for r in cur.fetchall()
+            ]
         finally:
             conn.close()
     else:
@@ -1671,6 +1742,15 @@ def admin_dashboard():
                 LIMIT 100
                 """
             ).fetchall()
+            eval_runs = conn.execute(
+                """
+                SELECT ts_utc, agent, n_samples, accuracy_decided, real_fp_rate,
+                       ai_recall, uncertain_share, errors, latency_p95_ms
+                FROM eval_reports
+                ORDER BY id DESC
+                LIMIT 30
+                """
+            ).fetchall()
         finally:
             conn.close()
 
@@ -1748,6 +1828,24 @@ def admin_dashboard():
             for r in key_requests
         ]
     ) or "<tr><td colspan='7' class='muted'>No API key requests yet</td></tr>"
+    def _pct(v):
+        return f"{round(v * 100, 1)}%" if v is not None else "—"
+    eval_rows = "".join(
+        [
+            "<tr>"
+            f"<td>{esc(_get(r, 'ts_utc') or '')}</td>"
+            f"<td>{esc(_get(r, 'agent') or '')}</td>"
+            f"<td style='text-align:right'>{_get(r, 'n') or 0}</td>"
+            f"<td style='text-align:right'>{_pct(_get(r, 'acc'))}</td>"
+            f"<td style='text-align:right'>{_pct(_get(r, 'real_fp'))}</td>"
+            f"<td style='text-align:right'>{_pct(_get(r, 'recall'))}</td>"
+            f"<td style='text-align:right'>{_pct(_get(r, 'uncertain'))}</td>"
+            f"<td style='text-align:right'>{_get(r, 'errors') or 0}</td>"
+            f"<td style='text-align:right'>{_get(r, 'p95') or '—'}ms</td>"
+            "</tr>"
+            for r in eval_runs
+        ]
+    ) or "<tr><td colspan='9' class='muted'>No eval runs yet</td></tr>"
 
     html = f"""<!doctype html>
 <html lang=\"en\">
@@ -1786,6 +1884,16 @@ def admin_dashboard():
         <thead><tr><th>ID</th><th>Time (UTC)</th><th>Name</th><th>Email</th><th>Company</th><th>Use case</th><th>Status</th></tr></thead>
         <tbody>
           {request_rows}
+        </tbody>
+      </table>
+    </div>
+
+    <div class=\"card\" style=\"margin-bottom:12px\">
+      <h2>Eval runs (test agent, last 30)</h2>
+      <table>
+        <thead><tr><th>Time (UTC)</th><th>Agent</th><th style=\"text-align:right\">Samples</th><th style=\"text-align:right\">Accuracy</th><th style=\"text-align:right\">Real-FP</th><th style=\"text-align:right\">AI recall</th><th style=\"text-align:right\">Uncertain</th><th style=\"text-align:right\">Errors</th><th style=\"text-align:right\">p95</th></tr></thead>
+        <tbody>
+          {eval_rows}
         </tbody>
       </table>
     </div>
@@ -2655,6 +2763,42 @@ def _free_quota_gate():
         "pricing_url": "/pricing",
         **_user_pricing(request.headers.get("X-Client-TZ") or request.form.get("tz")),
     }), 402
+
+
+@app.post("/api/eval-report")
+@limiter.limit(_API_IP_SAFETY_LIMIT, key_func=get_remote_address)
+def api_eval_report():
+    _ensure_eval_schema()
+    body = request.get_json(silent=True) or {}
+    overall = body.get("overall") or {}
+    details = json.dumps(body)[:200_000]
+
+    ph = "%s" if _DATABASE_URL else "?"
+    conn = _pg_conn() if _DATABASE_URL else _sqlite_conn()
+    try:
+        (conn.cursor() if _DATABASE_URL else conn).execute(
+            f"INSERT INTO eval_reports (ts_utc, agent, api_url, n_samples, accuracy_decided, accuracy_all, "
+            f"real_fp_rate, ai_recall, uncertain_share, errors, latency_p95_ms, details_json) "
+            f"VALUES ({ph},{ph},{ph},{ph},{ph},{ph},{ph},{ph},{ph},{ph},{ph},{ph})",
+            (
+                datetime.now(timezone.utc).isoformat(),
+                (body.get("agent") or "").strip()[:200] or None,
+                (body.get("api_url") or "").strip()[:300] or None,
+                _int_or_none(overall.get("n")),
+                _float_or_none(overall.get("accuracy_decided")),
+                _float_or_none(overall.get("accuracy_all")),
+                _float_or_none(overall.get("real_fp_rate")),
+                _float_or_none(overall.get("ai_recall")),
+                _float_or_none(overall.get("uncertain_share")),
+                _int_or_none(overall.get("errors")),
+                _int_or_none(overall.get("latency_p95_ms")),
+                details,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"status": "success"})
 
 
 @app.get("/api/usage")
